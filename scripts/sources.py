@@ -307,7 +307,7 @@ def read_source(name: str, raw: bytes, kind: str):
     try:
         if ext==".docx":
             _office_check(raw,True)
-            parts=fill_docx.inspect(io.BytesIO(raw))
+            parts=fill_docx.inspect(io.BytesIO(raw),text_only=kind=="material")
             if kind=="template":
                 if len(parts)>5000 or sum(len(p["text"]) for p in parts)>MAX_TEXT:
                     raise ValueError("模板超过 5000 段或 18 万字符，请简化后再导入。")

@@ -56,6 +56,7 @@ class Workbench(ThreadingHTTPServer):
         self.origin = "http://" + self.host
         self.key = secrets.token_urlsafe(32)
         self.jobs = set()
+        self.pending_preview = None
         self.lock = threading.Lock()
         self.closing = False
 
@@ -66,6 +67,7 @@ class Workbench(ThreadingHTTPServer):
     def cancel(self, closing=False):
         with self.lock:
             self.closing |= closing
+            self.pending_preview = None
             running = list(self.jobs)
         for job in running:
             terminate_tree(job)
@@ -80,6 +82,18 @@ class Workbench(ThreadingHTTPServer):
         with self.lock:
             if self.closing:
                 return error("工作台正在关闭。")
+            request=json.loads(data)
+            action=request["action"]
+            request.pop("hostNonce",None)
+            if action in ("preview","lookupPreview"):
+                self.pending_preview=secrets.token_hex(32)
+                request["hostNonce"]=self.pending_preview
+            elif action in ("model","lookup"):
+                request["hostNonce"]=self.pending_preview
+                self.pending_preview=None
+            elif action not in ("boot","needStatus"):
+                self.pending_preview=None
+            data=json.dumps(request,ensure_ascii=False,allow_nan=False).encode()
             job = subprocess.Popen([sys.executable, "-B", str(self.root / "scripts" / "desktop.py")],
                                    cwd=self.root, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                    stderr=subprocess.DEVNULL, **options)
@@ -186,7 +200,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def setup():
-    """Cache an isolated environment per Python ABI and dependency list."""
+    """Reuse a prepared interpreter. Never call a package index at startup."""
+    from importlib.util import find_spec
+    if all(find_spec(name) for name in ("docx","lxml","openpyxl","PIL","pypdfium2")):
+        run()
+        return 0
     requirements = ROOT / "requirements.txt"
     revision = hashlib.sha256(requirements.read_bytes()).hexdigest()[:16]
     if os.name == "nt":
@@ -199,11 +217,7 @@ def setup():
     python = folder / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     ready = folder / ".ready"
     if not (python.is_file() and ready.is_file()):
-        print("正在创建独立的运行环境并安装依赖，首次启动可能需要几分钟。", flush=True)
-        subprocess.run([sys.executable, "-I", "-m", "venv", str(folder)], check=True)
-        subprocess.run([str(python), "-I", "-m", "pip", "install", "--disable-pip-version-check",
-                        "--no-input", "-r", str(requirements)], check=True)
-        ready.touch()
+        sys.exit("缺少本地依赖。请使用已配好 requirements.txt 的 Python 环境，或随附的 Mac 应用。工作台不会自动安装软件。")
     args = [str(python), "-I", "-B", "-X", "utf8", str(Path(__file__).resolve())]
     if os.name == "nt":
         return subprocess.call(args)
@@ -238,4 +252,4 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         print("\n工作台已停止。")
     except (OSError, subprocess.CalledProcessError):
-        sys.exit("启动失败。请确认文件已完整解压，Python 包含 venv 和 pip，且首次安装可连接软件包源。")
+        sys.exit("启动失败。请确认文件已完整解压，并使用备妥依赖的 Python 环境。")

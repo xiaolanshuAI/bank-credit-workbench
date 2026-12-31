@@ -1,5 +1,6 @@
 """Prepare checked field values, editable Word drafts and a separate review list."""
 import argparse
+import review as evidence
 import io
 import re
 from copy import deepcopy
@@ -190,28 +191,15 @@ def write_feedback(out,fields,items,issues,is_project):
         issues.append("回复稿缺项："+"、".join(missing)+"。")
 
 
-def review(case,issues,is_project):
-    lines=["# 授信资料核对清单","","## 待核实与补件",""]
-    lines.extend("- "+x for x in dict.fromkeys(issues))
+def review(case,issues,is_project,mode="both",reviewed_at=None):
+    marked=isinstance(reviewed_at,str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z",reviewed_at)
+    state=("使用者在工作台标记本版已对照原件复核（UTC "+reviewed_at+"）。" if marked else "尚未记录本版人工复核。")
+    rows=evidence.assess(case,mode,is_project)
+    lines=["# 授信资料核对清单","",state+"仍需处理待核项，不能作为签批记录。","","## 待核实与补件",""]
+    lines.extend("- "+evidence.escape_text(x) for x in dict.fromkeys(issues))
     if not issues:
         lines.append("自动检查未发现缺项。仍需对照原件核实证据与结论。")
-    lines.extend(["","## 原始资料定位",""])
-    for group,ref in case.get("资料来源",{}).items():
-        if not is_project and group=="项目贷款":
-            continue
-        grouped={}
-        for k,v in ref.items():
-            if present(v):
-                grouped.setdefault(val(v),[]).append(k)
-        for loc,ks in grouped.items():
-            lines.append(f"- {group}的{'、'.join(ks)}见 {loc}")
-    for p in case.get("财务数据",[]):
-        lines.append("- 财务报表　"+"　".join(val(p.get(k)) or "待补" for k in ["期末日期","报表口径","金额单位","来源文件及页码"]))
-    if is_project:
-        for p in case.get("项目现金流",[]):
-            lines.append("- 项目现金流　"+"　".join(val(p.get(k)) or "待补" for k in ["期间","依据文件及定位"])+("　"+val(p.get("说明")) if p.get("说明") else ""))
-    for q in case.get("审批反馈",[]):
-        lines.append("- 审批意见 "+(val(q.get("原编号")) or "编号待核")+"　"+(val(q.get("依据文件及定位")) or "依据待补"))
+    lines.extend(["",evidence.markdown(rows).replace("# 资料来源核对表","## 资料来源核对表",1)])
     return "\n".join(lines)+"\n"
 
 
@@ -249,7 +237,7 @@ def main():
              or "核对取数" in x or "本息支出超过" in x or "计划筹资少于" in x)]
     if args.only=="feedback" or (args.only=="auto" and items):
         write_feedback(out,fields,items,issues,is_project)
-    (out/"核对清单.md").write_text(review(case,issues,is_project),encoding="utf-8")
+    (out/"核对清单.md").write_text(review(case,issues,is_project,args.only if args.only in ("feedback","report") else ("both" if items else "report")),encoding="utf-8")
     print(("项目贷款" if is_project else "企业授信")+f"。有效财务列 {count}，现金流行 {len(rows)}，审批意见 {len(items)}，核对事项 {len(set(issues))}。")
 
 

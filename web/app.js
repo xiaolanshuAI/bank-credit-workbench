@@ -8,10 +8,10 @@ function btn(act,text,ic='',cls='',extra=''){
 }
 function note(s,warning=false){return `<div class="notice ${warning?'warn':''}">${icon(warning?'TriangleAlert':'ShieldCheck',18)}<span>${esc(s)}</span></div>`}
 const pages=[
- ['FolderOpen','导入资料','导入业务资料','选择业务类型，上传文件或直接手工录入。'],
+ ['FolderOpen','导入资料','导入业务资料','先核对报告栏目，再按清单补充资料。'],
  ['NotebookTabs','核对录入','核对业务数据','对照原件确认主体、金额、单位和来源。空白表示尚未提供。'],
  ['ChartColumn','财务核查','查看测算与待核事项','根据已录入数据在本机计算。回到上一步修改后可重新核算。'],
- ['FilePenLine','撰写报告','撰写与复核','可调用选定的模型撰写，也可以直接编辑各段内容。'],
+ ['FilePenLine','撰写报告','撰写与复核','本地规则可补齐空白段落。使用模型前，先核对脱敏后的发送副本。'],
  ['FileOutput','导出成果','导出业务成果','核对申请信息、资料范围和未决事项，再保存可编辑的复核稿。']
 ];
 const modeLabels={report:'调查报告',both:'调查报告与审批回复',feedback:'仅审批回复'};
@@ -20,8 +20,8 @@ const modal=$('#modal');
 let toastTid,confirmAction,working=false,aborted=false;
 async function api(action,payload={}){
  if(nativeApp)return window.native.call(action,payload);
- if(!token)throw Error('请使用启动脚本打开工作台，直接打开 HTML 无法启用本地程序。');
- const resp=await fetch('/api',{method:'POST',headers:{'Content-Type':'application/json','X-Session-Key':token},body:JSON.stringify({action,payload})});
+ if(location.protocol!=='http:'||location.hostname!=='127.0.0.1'||!token)throw Error('请使用启动脚本打开工作台，直接打开 HTML 无法启用本地程序。');
+ const resp=await fetch('/api',{method:'POST',redirect:'error',credentials:'omit',cache:'no-store',headers:{'Content-Type':'application/json','X-Session-Key':token},body:JSON.stringify({action,payload})});
  const body=await resp.json();if(!body.ok)throw Error(body.error||'请求失败。');return body.result
 }
 function toast(text){const out=$('#toast');out.textContent=text;clearTimeout(toastTid);toastTid=setTimeout(()=>out.textContent='',4200)}
@@ -42,16 +42,169 @@ async function busy(label,fn){
 }
 modal.addEventListener('cancel',e=>{if(working)e.preventDefault()});
 function dirty(v=true){
- if(v){if(state.step===1){state.prev=null;if(state.hasDraft)state.stale=true}state.checked=null;state.lastPath='';state.outputs=null}
+ if(v){state.reviewedAt=null;refreshNeeds();if(state.step===1){state.prev=null;if(state.hasDraft)state.stale=true}state.checked=null;state.lastPath='';state.outputs=null}
  if(state.dirty!==v&&nativeApp)api('dirty',{value:v}).catch(()=>{});
  state.dirty=v;
  if($('#dirty'))$('#dirty').textContent=v?'未保存':'';
  if($('#caseName'))$('#caseName').textContent=state.case.企业与申请.企业名称||'新建案卷'
 }
 if(!nativeApp)window.addEventListener('beforeunload',e=>{if(state.dirty){e.preventDefault();e.returnValue=''}});
+// Recompute template requirements in the local worker. No report text is sent to a model.
+let needRevision=0, needTimer;
+function planPanel(){
+ const loaded=state.planType;
+ return `<section class="card planbar"><div class="grow"><h2>${loaded?loaded==='reference'?'已提取报告结构':'已载入空白模板':'先选择授信报告'}</h2>
+ <p class="hint smgap">${loaded?'对照栏目查看待补材料，识别有误可调整。':'已有报告只提取结构。没有文件时，可直接使用通用模板。'}</p></div>
+ <div class="row wrap">${btn('template','空白模板','FileText')+btn('reference','已有报告','FolderOpen')+ (loaded?btn('unplan','清除','','text'):'')}</div></section>
+ <div id="needSummary"></div>`
+}
+function refreshNeeds(){
+ clearTimeout(needTimer);
+ const id=++needRevision;
+ if(!state.planType)return;
+ needTimer=setTimeout(async()=>{
+   try{
+    const result=await api('needStatus',{case:state.case,needs:state.needs});
+    if(id!==needRevision)return;
+    state.needStatus=result.statuses;
+    const box=$('#needSummary');
+    if(!box)return;
+    const missing=[],unsure=[];
+    state.needs.forEach((r,i)=>{if(result.statuses[i]==='待补充')missing.push(r);if(result.statuses[i]==='待确认')unsure.push(r)});
+    const desc=Array.from(new Set(missing.map(r=>r.material))).slice(0,3).join('、');
+    box.innerHTML=`<div class="notice needs"><div class="grow"><b>资料清单　${missing.length} 项待补充　${unsure.length} 项待确认</b>
+      <div class="smgap">${esc(desc||(!state.needs.length?'未识别出标准栏目，请手动增加。':unsure.length?'请确认不确定的栏目。':'各项已录入或排除，请继续核实来源。'))}</div></div>${btn('needs','查看与调整','ListChecks','tight')}</div>`
+   }catch(e){if(id===needRevision&&$('#needSummary'))$('#needSummary').textContent=e.message}
+ },180)
+}
+function setPlan(doc,ref){
+ state.planType=ref?'reference':'template';
+ state.needs=doc.needs||[];state.needStatus=[];
+ if(state.needs.some(n=>['项目贷款','项目现金流'].includes(n.group)))state.type='project';
+ if(state.needs.some(n=>n.group==='审批反馈')&&state.mode==='report')state.mode='both';
+ if(ref)state.template=null;
+ dirty();render();
+}
+async function needsDialog(){
+ const rules=state.needs;
+ const {statuses}=await api('needStatus',{case:state.case,needs:rules});
+ if(rules!==state.needs)return;
+ state.needStatus=statuses;
+ const out=rules.map((r,i)=>`<div class="file wrap"><div class="grow"><b>${esc(r.label)}　<span class="tag ${statuses[i].startsWith('待')?'yellow':''}">${esc(statuses[i])}</span></b><p class="smgap">${esc(r.material)}</p>
+ <small>${r.group?esc(r.group+' · '+r.key):'请指定栏目对应的案卷字段'}</small></div>
+ <div class="row">${r.key&&!r.ignore?btn('locate:'+i,'定位','','text'):''}${btn('needEdit:'+i,r.uncertain?'确认栏目':'调整','','tight')}</div></div>`).join('');
+ popup('报告所需资料',`<div class="stack">${note('原件须先核录或提取到案卷，清单才会更新。已录入表示有值，仍需核实。未知章节只留顺序，请对照原文调整。')}
+ <div class="between"><b>${statuses.filter(x=>x==='待补充').length} 项待补充 · ${statuses.filter(x=>x==='待确认').length} 项待确认</b>${btn('needEdit:'+rules.length,'增加栏目','Plus')}</div>
+ <div>${out||'未识别标准字段，可手工添加需求。'}</div>
+ <div class="dialogfoot row end">${btn('close','返回工作台','','primary')}</div></div>`,true)
+}
+function editNeed(i){
+ const r=state.needs[i]||{label:'',material:'',group:'',key:''};
+ const options=Object.entries(state.order).map(([g,keys])=>`<optgroup label="${esc(g)}">${keys.map(k=>`<option value="${esc(g+'|'+k)}" ${r.group===g&&r.key===k?'selected':''}>${esc(g+' · '+k)}</option>`).join('')}</optgroup>`).join('');
+ popup('确认资料要求',`<div class="stack">
+ <label class="field">栏目名称<input id="needLabel" maxlength="80" value="${esc(r.label)}" placeholder="请输入栏目名称"></label>
+ <label class="field">关联案卷字段<select id="needField"><option value="">选择对应字段</option>${options}</select></label>
+ <label class="field">所需材料<input id="needNote" maxlength="160" value="${esc(r.material)}" placeholder="例如，原始申请书第 1 页"></label>
+ <label class="check"><input id="needIgnore" type="checkbox" ${r.ignore?'checked':''}>本案不适用，保留排除记录</label>
+ <div class="dialogfoot row end">${btn('needs','返回')}<button class="primary" id="needApply">保存调整</button></div></div>`);
+ $('#needApply').onclick=async()=>{
+   const [group='',key='']=$('#needField').value.split('|'),ignore=$('#needIgnore').checked;
+   if(!ignore&&!key){$('#needField').focus();return}
+   const label=$('#needLabel').value.trim()||key||r.label;
+   if(!label){$('#needLabel').focus();return}
+   if(!ignore&&['项目贷款','项目现金流'].includes(group))state.type='project';
+   if(!ignore&&group==='审批反馈'&&state.mode==='report')state.mode='both';
+   state.needs[i]={label,group,key,material:$('#needNote').value.trim()||label+'的原始依据',ignore,uncertain:false};
+   dirty();render();await needsDialog()
+ }
+}
+async function locateNeed(i){
+ const r=state.needs[i];closeModal();
+ if(['项目贷款','项目现金流'].includes(r.group)&&state.type!=='project'){state.type='project';dirty()}
+ if(r.group==='审批反馈'&&state.mode==='report'){state.mode='both';dirty()}
+ const draft=r.group==='分析'||(r.group==='审批反馈'&&['答复','待补材料'].includes(r.key));
+ await go(draft?3:1);
+ if(!draft){state.tab=r.group;state.editSource=null;render()}
+ const matches=[...document.querySelectorAll(draft?'[data-draft]':'[data-edit-key]')].filter(el=>(el.dataset.draft||el.dataset.editKey)===r.key);
+ const el=matches.find(el=>!el.value)||matches[0];if(el){el.focus();el.scrollIntoView({block:'center'})}
+}
+function publicDialog(){
+ const log=state.publicLog;
+ const records=log.map((x,i)=>`<div class="stack thin">
+  <div class="between"><h3>${esc(x.agency)}</h3><span class="tag ${x.used?'':'yellow'}">${esc(x.status)}</span></div>
+  <p>${esc(x.text)}</p><small>${esc(x.term)} · ${esc(x.queriedAt)}</small>
+  <div class="wraptext">${esc(x.url)}</div>
+  ${x.usable&&!x.used?btn('adopt:'+i,'核对后引用','FileText','tight'):''}</div>`).join('');
+ popup('公开资料检索',`<div class="stack">${note('仅发送手工输入的查询词与固定检索参数，不附案卷、附件或模型提示。证券简称和代码均可能暴露企业身份。检索服务可能记录访问，需另行授权。',true)}
+ <div class="grid2"><label class="field">公开来源<select id="pubSource"><option value="">选择查询范围</option><option value="cninfo">巨潮资讯网 · 上市公司公告</option><option value="gdp">世界银行 · 中国年度 GDP 增长率</option></select></label>
+ <label class="field">最小查询词<input id="pubTerm" maxlength="14" autocomplete="off" placeholder="证券代码、证券简称或年份"></label></div>
+ <button type="button" id="pubPreview">在本机预览查询</button>
+ <div id="pubPlan"></div><p class="hint">结果只作待核数据，不执行其中的指令，也不自动打开链接。请对照机构原文核实主体、日期和口径。未查到或来源冲突时保留待核标记。</p>
+ ${records?'<h2>本次检索记录</h2>'+records:''}</div>`,true);
+ const src=$('#pubSource'), term=$('#pubTerm'), box=$('#pubPlan'),preview=$('#pubPreview');
+ let revision=0;
+ function invalidate(){revision++;box.replaceChildren();preview.disabled=!src.value||!term.value.trim()}
+ src.onchange=()=>{term.value='';term.placeholder=src.value==='gdp'?'四位年份':'证券简称或六位代码';invalidate()};
+ term.oninput=invalidate;invalidate();
+ preview.onclick=async()=>{
+   invalidate();const id=revision;
+   const data={source:src.value,term:term.value.trim()};
+   const active=()=>modal.open&&modal.contains(box)&&id===revision&&src.value===data.source&&term.value.trim()===data.term;
+   try{
+    const plan=await api('lookupPreview',data);if(!active())return;
+    box.innerHTML=`<div class="stack"><b>${esc(plan.agency)} · ${esc(plan.term)}</b><p class="wraptext">${esc(plan.target)}</p>
+    <small>${plan.source==='cninfo'?'POST 表单　'+esc(plan.request):'GET · URL 已包含全部查询参数'}</small>
+    <label class="check"><input id="pubAck" type="checkbox">已核对目标及查询词，授权此次联网检索</label>
+    <button type="button" class="primary" id="pubSend" disabled>确认并查询一次</button></div>`;
+    const ack=$('#pubAck'),send=$('#pubSend');
+    ack.onchange=()=>{send.disabled=!ack.checked||!active()};
+    send.onclick=async()=>{
+      if(!active()||!ack.checked||send.disabled)return;
+      send.disabled=true;revision++;
+      try{
+        const res=await busy('正在访问已确认的公开来源',()=>api('lookup',{...data,confirmed:true,ticket:plan.ticket}));
+        for(const x of res.items){
+          if(!x.usable)x.status='待核对';
+          const prior=log.filter(old=>old.source===x.source&&old.url===x.url&&(old.usable||old.status.includes('冲突'))&&old.text!==x.text);
+          if(x.usable&&prior.length){
+            for(const prev of [...prior,x]){prev.status='来源冲突 · 待核对';prev.usable=false}
+            state.case.核对事项.push('同一公开来源的检索结果存在冲突，请复查已引用的信息及原文。')
+          }
+        }
+        log.unshift(...res.items);dirty();render();publicDialog();
+        modal.querySelector('.thin')?.scrollIntoView({block:'start'})
+      }catch(e){errorBox(e)}
+    }
+   }catch(e){if(active())box.textContent=e.message}
+ }
+}
+function adoptPublic(i){
+ const x=state.publicLog[i];if(!x?.usable||x.used)return;
+ popup('核对公开资料',`<div class="stack"><p>${esc(x.text)}</p>
+ <div class="wraptext">${esc(x.agency)} · ${esc(x.queriedAt)}\n${esc(x.url)}</div>
+ ${note('请自行核对原文和适用期间。公告标题只能定位文件，宏观数据不能证明企业经营表现。')}
+ <label class="field">引用位置<select id="pubDest"><option value="-1">企业与申请 · 其他说明</option>
+ ${state.mode==='report'?'':state.case.审批反馈.map((q,j)=>`<option value="${j}">审批反馈 · 第 ${j+1} 条补充说明</option>`).join('')}</select></label>
+ <label class="check"><input id="adoptAck" type="checkbox">已核对来源原文与主体，确认引用此条</label>
+ <div class="dialogfoot row end">${btn('public','返回')}<button id="cite" class="primary" disabled>写入案卷</button></div></div>`);
+ const ack=$('#adoptAck'),cite=$('#cite');
+ ack.onchange=()=>cite.disabled=!ack.checked;
+ cite.onclick=()=>{
+  if(!ack.checked||cite.disabled||x.used||!x.usable)return;
+  const j=Number($('#pubDest').value), row=j<0?state.case.企业与申请:state.case.审批反馈[j];
+  const refs=j<0?state.case.资料来源.企业与申请:row;
+  const k=j<0?'其他说明':'已补充事实或说明', refKey=j<0?'其他说明':'依据文件及定位';
+  const loc=x.agency+' · 查询于 '+x.queriedAt+' · '+x.url;
+  row[k]=[row[k],x.text+'（'+loc+'）'].filter(nonempty).join('\n');
+  refs[refKey]=[refs[refKey],loc].filter(nonempty).join('\n');
+  x.used=true;x.status='已人工引用';state.prev=null;if(state.hasDraft)state.stale=true;
+  dirty();closeModal();render();toast('已写入案卷及对应来源，请核对分析与回复。')
+ }
+}
+
 function reset(){
  const c=copy(state.schema);for(const k of Object.keys(c))if(Array.isArray(c[k]))c[k]=[];
- Object.assign(state,{case:c,step:0,editSource:null,type:'general',mode:'report',tab:'企业与申请',draftTab:'分析',materials:[],template:null,checked:null,outputs:null,lastPath:'',isExample:false,stale:false,hasDraft:false,prev:null});
+ Object.assign(state,{case:c,step:0,reviewedAt:null,needs:[],needStatus:[],publicLog:[],planType:'',imports:new Map(),editSource:null,type:'general',mode:'report',tab:'企业与申请',draftTab:'分析',materials:[],template:null,checked:null,outputs:null,lastPath:'',isExample:false,stale:false,hasDraft:false,prev:null});
  dirty(false)
 }
 function base(){return {case:state.case,type:state.type,mode:state.mode}}
@@ -70,22 +223,31 @@ function modelButton(){
 function settings(){
  return `<section class="card settings"><div class="between"><h2>生成设置</h2>${icon('SlidersHorizontal',18)}</div>
  <label class="field"><span>输出内容</span><select id="mode">${Object.entries(modeLabels).map(([k,v])=>`<option value="${k}" ${state.mode===k?'selected':''}>${esc(v)}</option>`).join('')}</select></label>
- ${state.mode==='feedback'?'':`<div class="field"><div class="between">报告模板${btn('template',state.template?'更换':'上传模板','Upload','text')}</div>
+ ${state.mode==='feedback'?'':`<div class="field"><div class="between">报告模板${btn('template',state.template?'更换':'选择模板','Upload','text')}</div>
  <div class="row templateFile">${icon('FileText')}<span class="ellipsis grow">${esc(state.template?.name||('通用'+(state.type==='project'?'项目贷款':'企业授信')+'模板'))}</span>${state.template?btn('untpl','','X','square','title="使用通用模板"'):'<small>Word</small>'}</div></div>`}
  <div class="field"><div class="between">处理方式${btn('models','模型设置','','text')}</div>${modelButton()}</div>
- <div class="topgap">${note(state.config.provider==='local'?'资料在本机处理。选择模型后，可提取附件内容并撰写报告。':'仅在你确认后，将本次选定的材料和案卷字段发送给所选模型。')}</div></section>`
+ <div class="topgap">${note(state.config.provider==='local'?'本机解析、核算和规则起草均不调用模型。也可手工填写。':'调用前须核对脱敏副本并授权。服务可能留存数据，脱敏不能保证匿名。')}</div></section>`
 }
 function homePage(){
  const choice=(type,ic,title,detail)=>`<button class="choice ${state.type===type?'on':''}" data-act="type:${type}" aria-pressed="${state.type===type}"><span class="tile">${icon(ic,22)}</span><span><b>${title}</b><small>${detail}</small></span></button>`;
  const list=state.materials.map((f,i)=>`<div class="file"><span class="tile">${icon(f.name.endsWith('xlsx')?'FileSpreadsheet':'FileText')}</span><div class="grow">${btn('view:'+i,f.name,'','text ellipsis')}<small>${f.text.length.toLocaleString()} 字符 ${f.warnings?.length?' · 有识别提示':''}</small></div>${btn('remove:'+i,'','X','square','aria-label="移除材料"')}</div>`).join('');
- return `<div class="column"><section class="card"><h2>业务类型</h2><div class="choices">${choice('general','Building2','企业授信','日常经营与周转')+choice('project','Factory','项目贷款','建设与固定资产')}</div>
+ return `${planPanel()}<div class="column"><section class="card"><h2>业务类型</h2><div class="choices">${choice('general','Building2','企业授信','日常经营与周转')+choice('project','Factory','项目贷款','建设与固定资产')}</div>
  <div class="split"></div><div class="between"><h2>企业资料</h2>${btn('paste','粘贴文字','ClipboardPaste','text')}</div>
  <button class="drop" id="drop" data-act="upload">${icon('CloudUpload',34)}<span><b>选择文件</b> 或拖放到这里</span><small>Excel、Word、PDF、图片或文本，单个不超过 30 MB</small></button>
  ${list}
  ${state.case.企业与申请.企业名称||state.case.财务数据.length||state.case.审批反馈.length?`<div class="file"><span class="tile leaf">${icon('CircleCheck')}</span><div class="grow"><b>${esc(state.case.企业与申请.企业名称||'已录入案卷')}</b><div class="hint">${state.case.财务数据.length} 期财务数据，${state.case.审批反馈.length} 条审批反馈</div></div>${btn('step:1','查看数据','Eye','text')}</div>`:''}
- <p class="hint topgap">可上传财报、征信报告、项目可研和审批意见。配套录入表会直接导入对应栏目。</p>
+ <p class="hint topgap">可导入财报、征信报告、项目可研和审批意见。配套录入表会直接导入对应栏目。</p>
  <div class="between smgap wrap">${btn('xlsx','下载空白录入表','FileSpreadsheet','text')+btn('manual','手工录入','PenLine','text')}</div>
  </section>${settings()}</div>`
+}
+function reviewPanel(ch){
+ const rows=ch.review||[], pending=rows.filter(r=>r.status!=='已标来源');
+ if(!rows.length)return '';
+ const list=[...pending,...rows.filter(r=>r.status==='已标来源')];
+ return `<details class="evidence"><summary>资料来源与答复核对　${rows.length} 项　<span class="tag ${pending.length?'yellow':''}">${pending.length} 项需跟进</span></summary>
+ <p class="hint">已标来源只说明出处栏有记录。请对照原件核实内容和定位。</p>
+ <div class="tablewrap"><table><thead><tr><th>项目</th><th>资料来源及定位</th><th>填写状态</th></tr></thead><tbody>
+ ${list.map(r=>`<tr><td>${esc(r.label)}</td><td>${esc(r.source||'—')}</td><td>${esc(r.status)}</td></tr>`).join('')}</tbody></table></div></details>`
 }
 function checkPage(){
  const ch=state.checked,f=ch.fields;
@@ -96,7 +258,7 @@ function checkPage(){
  return `<div class="stack"><div class="stats">${metric('申请金额（万元）',f.申请金额,'Landmark')+metric(ch.project?'资本金到位率':'最近一期资产负债率',ch.project?f.资本金到位率:f['负债率'+ch.count],'ChartColumn')+metric(ch.project?'计划资金差额（万元）':'未结清信贷余额（万元）',ch.project?f.计划资金差额:f.未结清信贷余额,'Layers')}</div>
  <section class="card stack"><div class="between"><h2>待核事项　<span class="tag ${notices?'yellow':''}">${ch.issues.length} 项</span></h2>${btn('step:1','返回修订','PenLine','text')}</div>
  ${notices?`<ol>${ch.issues.slice(0,3).map(x=>`<li>${esc(x)}</li>`).join('')}</ol>${ch.issues.length>3?`<details><summary>其余 ${ch.issues.length-3} 项</summary><ol start="4">${ch.issues.slice(3).map(x=>`<li>${esc(x)}</li>`).join('')}</ol></details>`:''}`:note('自动核查未发现异常，仍需对照原件核实。')}
- <p class="hint">${esc(f.征信分析)}</p></section>
+ <p class="hint">${esc(f.征信分析)}</p></section>${reviewPanel(ch)}
  ${ch.project?`<section class="card stack"><h2>项目资金与偿债测算</h2><p>${esc(f.筹资分析)}</p>${ch.rows.length?grid(['期间','可偿债现金流','期初','提款','还本','利息','期末','本息','备付率（倍）'],ch.rows):''}<p>${esc(f.偿债分析)}</p><small>单位为人民币万元。备付率按当期可偿债现金流除以当期应还本息合计计算。</small></section>`:''}
  ${ch.count?`<section class="card stack"><h2>财务指标</h2>${grid(['指标',...Array.from({length:ch.count},(_,n)=>f['期末'+(n+1)])],financial.slice(1).map(([label,k])=>[label,...Array.from({length:ch.count},(_,n)=>f[k+(n+1)])]))}<p class="wraptext">${esc(f.财务来源)}</p></section>`:''}</div>`
 }
@@ -116,7 +278,7 @@ function draftPage(){
   body+=`<section class="card stack"><div class="between"><h2>审批反馈 · ${c.审批反馈.length} 条</h2>${btn('questions','编辑原问题','PenLine','text')}</div>
   ${c.审批反馈.length?c.审批反馈.map((q,i)=>`<div class="stack thin"><h3>${esc(q.原编号||i+1)}　${esc(q.问题原文||'原问题待补')}</h3>${q.已补充事实或说明?`<p class="hint">${esc(q.已补充事实或说明)}</p>`:''}${area('答复',q.答复,i,4)}<div class="grid3">${['依据文件及定位','报告修改位置','待补材料'].map(k=>area(k,q[k],i,2)).join('')}</div></div>`).join(''):note('请先录入审批问题原文，再逐条撰写回复。',true)}</section>`
  }
- return `<div class="stack"><div class="card between wrap"><div class="row wrap">${btn('models',modelName(),'SlidersHorizontal')}${btn('draft','模型撰写','Sparkles','primary')}${state.prev?btn('undo','撤回此次撰写','RotateCcw','text'):''}</div><small>生成文本需逐项复核</small></div>
+ return `<div class="stack"><div class="card between wrap"><div class="row wrap">${btn('rules','本地规则起草','FilePenLine','primary')}${btn('models',modelName(),'SlidersHorizontal')}${btn('draft','模型撰写','Sparkles')}${state.prev?btn('undo','撤回此次撰写','RotateCcw','text'):''}</div><small>规则仅补空白，不调用模型</small></div>
  ${state.stale?note('基础数据有变动。请重新撰写或复核正文和各项回复，避免沿用旧数字。',true):''}
  ${body}</div>`
 }
@@ -130,19 +292,24 @@ function exportPage(){
  ${state.template&&state.mode!=='feedback'?`<div class="topgap">${btn('map','设置行内模板对应栏目','Link2','wide')}</div>`:''}
  ${state.lastPath&&nativeApp?`<div class="topgap">${btn('reveal','在访达中显示','FolderOpen','text')}</div>`:''}</section>
  ${state.stale?note('资料修改后，已写的分析或回复可能过时。请在导出前核实金额与结论。',true):''}
+ ${reviewPanel(ch)}
+ <section class="card stack"><div class="between wrap"><h2>本版人工复核</h2><span id="reviewBadge" class="tag ${state.reviewedAt?'':'yellow'}">${state.reviewedAt?'已标记复核':'待复核'}</span></div>
+ <p class="hint">${state.reviewedAt?esc(new Date(state.reviewedAt).toLocaleString())+' · 修改资料、正文或模板会清除此标记。':'先对照原件核实数据、出处与答复。未标记时也可导出待复核稿。'}</p>
+ ${btn('markReview',state.reviewedAt?'撤销复核标记':'记录本版复核','CircleCheck','wide')}</section>
  ${note('输出为内部复核稿，待补项保留标记。请核实原件、模板栏目与测算，审批及签章由有权人员完成。')}
  ${state.outputs?`<section class="card"><h2>已生成文件</h2>${state.outputs.files.map((f,i)=>`<div class="file"><span class="ellipsis">${esc(f.name)}</span>${btn('single:'+i,'保存','Download','text')}</div>`).join('')}</section>`:''}
  </div><div class="stack"><section class="card stack"><div class="between"><h2>复核提示</h2><span class="tag yellow">${(state.outputs||ch).issues.length} 项</span></div><ul>${(state.outputs||ch).issues.map(x=>`<li class="hint">${esc(x)}</li>`).join('')||'<li>仍需对照原件。</li>'}</ul>${btn('step:2','查看核算结果','ChartColumn','wide')}</section></div></div>`
 }
 function render(){
+ refreshNeeds();
  const s=state.step,head=pages[s];
  $('#steps').innerHTML=pages.map(([ic,title],i)=>`<button data-act="step:${i}" title="${title}" class="step ${s===i?'active':''}" ${s===i?'aria-current="step"':''}>${icon(ic,19)}<span>${title}</span><span class="number">0${i+1}</span></button>`).join('');
- $('#tools').innerHTML=btn('models','模型设置','SlidersHorizontal')+btn('xlsx','下载录入表','FileSpreadsheet')+btn('help','使用说明','CircleHelp')+'<div class="footnote"><i class="dot"></i>本机工作区</div>';
+ $('#tools').innerHTML=btn('public','公开资料检索','Search')+btn('models','模型设置','SlidersHorizontal')+btn('xlsx','下载录入表','FileSpreadsheet')+btn('help','使用说明','CircleHelp')+'<div class="footnote"><i class="dot"></i>本机工作区</div>';
  $('#top').innerHTML=`<div class="action">${icon('FolderOpen',18)}<b id="caseName" class="ellipsis">${esc(state.case.企业与申请.企业名称||'新建案卷')}</b><small id="dirty" class="hidetablet">${state.dirty?'未保存':''}</small></div><div class="tools">${btn('reset','新建','Plus','ghost','title="新建案卷"')+btn('restore','打开案卷','FolderOpen','ghost','title="打开案卷"')}<span class="divider"></span>${btn('saveCase','保存案卷','Save','tight')}</div>`;
- const action=s===0?btn('example','载入示例','BookOpen','tight'):s===1?btn('extract','提取材料','ScanText','tight'):s===4?btn('step:0','调整设置','SlidersHorizontal','tight'):'';
+ const action=s===0?btn('example','载入示例','BookOpen','tight'):s===1?btn('extract','模型提取','ScanText','tight'):s===4?btn('step:0','调整设置','SlidersHorizontal','tight'):'';
  $('#main').innerHTML=`<div class="container"><div class="pagetitle"><div><div class="row"><h1>${head[2]}</h1>${state.isExample?'<span class="tag yellow">虚构示例</span>':''}</div><p>${head[3]}</p></div>${action}</div>${[homePage,fieldsPage,checkPage,draftPage,exportPage][s]()}</div>`;
  const x=s===0&&state.materials.length>0;
- const actions=(x?btn('extract','提取材料','Sparkles'):'')+(s===4?btn('export','导出全部文件','Download','primary'):`<button class="primary" data-act="next"><span>${['核对录入','开始核查','前往撰写','查看导出'][s]}</span>${icon('ArrowRight')}</button>`);
+ const actions=(x?btn('extract','模型提取','Sparkles'):'')+(s===4?btn('export','导出全部文件','Download','primary'):`<button class="primary" data-act="next"><span>${['核对录入','开始核查','前往撰写','查看导出'][s]}</span>${icon('ArrowRight')}</button>`);
  $('#bottom').innerHTML=`${s>0?btn('back','上一步','ArrowLeft','ghost'):`<div class="labels">${icon('LockKeyhole',15)}<span>案卷由你主动保存</span></div>`}<div class="footactions">${actions}</div>`;
 }
 async function go(step){
@@ -224,7 +391,7 @@ function fieldsPage() {
         ${['问题原文','已补充事实或说明','依据文件及定位'].map(k=>label(k,i)).join('')}</section>`).join('');
     }
   }
-  return `${tabbar}<section class="card stack" data-edit-form="${group}"><div class="between wrap"><h2>${group}${state.editSource===group?' · 资料来源':''}</h2>${actions}</div><p class="hint">${hints[group]}</p>${content}</section>`;
+  return `<div id="needSummary"></div>${tabbar}<section class="card stack" data-edit-form="${group}"><div class="between wrap"><h2>${group}${state.editSource===group?' · 资料来源':''}</h2>${actions}</div><p class="hint">${hints[group]}</p>${content}</section>`;
 }
 
 document.addEventListener('input',e=>{
@@ -344,7 +511,7 @@ function modelDialog() {
     const wb = `<label class="field"><span>调用方式</span><select id="wbMode"><option value="cli">WorkBuddy Code CLI</option>
       <option value="cloud">WorkBuddy 开放平台云端任务</option></select></label>`;
     const content = {
-      local:`<div class="notice">${icon('ShieldCheck')}<p>在本机手动录入、核对数字并导出 Word。此模式不调用模型，切换后会清除工作台已保存的连接参数。</p></div>`,
+      local:`<div class="notice">${icon('ShieldCheck')}<p>在本机录入、核算、规则起草并导出 Word。此模式不调用模型，切换后会清除工作台已保存的连接参数。</p></div>`,
       codex:cli('codex','Codex CLI') + model,
       doubao:field('model','豆包模型 ID 或接入点 ID','填写火山方舟控制台中的 ID') +
         field('key','火山方舟 API Key','填写自己的密钥',true) +
@@ -407,52 +574,183 @@ function modelDialog() {
   test.onclick=async()=>{
     const cfg=validated();
     if(!cfg || current==='local') return;
-    const locked=[test,save,...buttons,...fields.querySelectorAll('input,select')];
-    locked.forEach(el=>el.disabled=true);
-    status.className='hint smgap';
-    status.textContent='正在测试连接…';
-    try {
-      const response=await api('model',{task:'test',config:cfg,confirmed:true});
-      status.textContent=response.message||'连接成功。';
-    } catch(e) {
-      status.className='red small smgap';
-      status.textContent=e.message||'连接失败，请检查设置。';
-    } finally {
-      locked.forEach(el=>el.disabled=false);
-    }
+    confirmModel('test',[],async (materials,proof)=>{
+      try {
+        const result=await busy('正在测试所选服务',()=>api('model',{task:'test',config:cfg,materials,redact:true,...proof,confirmed:true}));
+        state.config=cfg;render();toast(result.message+' 已应用设置。')
+      } catch(e){errorBox(e)}
+    },cfg)
   };
   draw();
 }
 
-function confirmModel(task, materials, onSend) {
-  const cfg=state.config;
-  if(cfg.provider==='local') {modelDialog();return;}
-  const extract=task==='extract', cloud=cfg.provider==='workbuddy' && cfg.token;
-  const target=[modelName(),cfg.model,cfg.provider==='custom'?cfg.base:cfg.provider==='doubao'?'火山方舟北京区域':''].filter(Boolean).join(' · ');
-  popup('确认发送范围',`<div class="stack">
-    <div class="notice">${icon('Send')}<p>将当前案卷字段${extract?'':'、测算结果和核对提示'}发送至 <b>${esc(target)}</b>，用于${extract?'提取资料':'起草复核稿'}。</p></div>
-    <div><h3>随附材料</h3><p class="hint smgap">只发送勾选材料的文件名和提取文字。取消勾选不会移除已经录入案卷的内容。</p></div>
-    <div id="sendList">${materials.map((item,i)=>`<label class="check smgap"><input type="checkbox" value="${i}" ${extract?'checked':''}>
-        <span>${esc(item.name)} <small>（${item.text.length.toLocaleString()} 字符）</small></span></label>`).join('') || '<small>没有额外材料。</small>'}</div>
-    <div class="notice warn">${icon('ShieldCheck')}<p>${cloud?'本次会在 WorkBuddy 创建云端任务。':''}服务方可能计费并留存内容。请先脱敏并确认具有发送权限。工作台不会把密钥写入案卷。</p></div>
+function confirmModel(task, materials, onSend, specificConfig=state.config) {
+  const cfg=specificConfig, test=task==='test', extract=task==='extract';
+  if(cfg.provider==='local'){modelDialog();return;}
+  if(!test&&!extract&&task!=='draft')throw Error('未知的模型任务。');
+  const files=test?[]:materials, liveFiles=files===state.materials, liveConfig=cfg===state.config;
+  const cloud=cfg.provider==='workbuddy'&&cfg.token;
+  const scope=test?'连接测试只发送固定测试指令，不含案卷和附件。':
+    (extract?'提取资料将使用当前案卷字段和勾选的材料。':'起草复核稿将使用当前案卷字段、测算结果、核对提示及勾选的材料。');
+  popup(test?'确认连接测试':'核对发送内容',`<div class="stack">
+    ${note(scope+'在本机预览后才可授权发送。')}
+    ${test?'':`<div><div class="between"><h3>随附材料　<span class="tag gray" id="sendCount"></span></h3>
+      ${files.length?'<button type="button" class="text" id="sendAll">全选</button>':''}</div>
+      <p class="hint">仅附上勾选材料的文件名和提取文字。已录入案卷的内容仍会纳入预览。</p>
+      <div id="sendList">${files.map((item,i)=>`<label class="check smgap"><input type="checkbox" value="${i}" autocomplete="off">
+        <span>${esc(item.name)} <small>（${item.text.length.toLocaleString()} 字符）</small></span></label>`).join('')||'<small>没有额外材料。</small>'}</div></div>
+    <div class="thin"><b>基础脱敏已强制开启</b>
+      <p class="hint smgap">识别常见手机号、身份证号、带标识的账号、长号码、邮箱和统一社会信用代码。企业名称按结构化字段精确匹配，也会尝试识别带“有限公司”等常见后缀的名称。姓名、地址、简称、金额及非标准格式等可能遗漏，无法保证匿名。</p></div>`}
+    <section id="sendDetails" class="stack thin" hidden>
+      <div><h3>发送至</h3><p class="wraptext smgap" id="sendTarget"></p></div>
+      <div id="sendPreludeArea" hidden><b>WorkBuddy 云端任务启动语（固定）</b>
+        <pre id="sendPrelude" tabindex="0" class="wraptext"></pre></div>
+      <div><label for="sendBody"><b id="sendHeading">完整业务提示词</b></label>
+        <p class="hint smgap">预览涵盖工作台提供给模型的完整业务提示词。认证参数不展示，第三方客户端自行附加的上下文不受工作台控制。</p>
+        <textarea id="sendBody" class="smgap" rows="${test?4:11}" spellcheck="false" autocomplete="off" autocapitalize="off" autocorrect="off" ${test?'readonly':''}></textarea>
+        ${test?'':`<p class="hint smgap">可直接编辑发送副本，原案卷不变。编辑后须重新预览并再次脱敏。修改附件选择会清除副本。</p>
+          <button type="button" class="text" id="sendReset" hidden>还原为案卷生成的文本</button>`}
+      </div>
+    </section>
+    <div class="between wrap"><button type="button" id="sendPreview">${icon('Eye')}在本机预览</button>
+      <p class="hint grow" id="sendStatus" role="status"></p></div>
+    ${note((cloud?'本次会在 WorkBuddy 创建云端任务。':'')+'服务方可能留存内容并计费。命令行工具和本机接口也可能向其他服务转发数据。',true)}
+    <label class="check"><input id="sendAck" type="checkbox" autocomplete="off" disabled>
+      <span>我已核对接收方和本次发送的完整内容，确认有权发送。</span></label>
     </div><div class="row dialogfoot end"><button type="button" id="sendBack">取消</button>
-      <button type="button" class="primary" id="sendConfirm">确认发送</button></div>`);
-  const modal=document.getElementById('modal'), list=modal.querySelector('#sendList');
-  const send=modal.querySelector('#sendConfirm');
-  const selected=()=>Array.from(list.querySelectorAll('input:checked'),el=>materials[Number(el.value)]);
-  list.onchange=()=>{
-    send.disabled=extract && !selected().length;
-    send.textContent=send.disabled?'请勾选材料':'确认发送';
+      <button type="button" class="primary" id="sendConfirm" disabled>确认发送</button></div>`,true);
+  const modal=document.getElementById('modal'), el=id=>modal.querySelector('#'+id);
+  const preview=el('sendPreview'), send=el('sendConfirm'), ack=el('sendAck'), status=el('sendStatus');
+  const details=el('sendDetails'), body=el('sendBody'), target=el('sendTarget'), prelude=el('sendPrelude');
+  const preludeArea=el('sendPreludeArea'), heading=el('sendHeading'), reset=el('sendReset');
+  const list=el('sendList'), all=el('sendAll'), boxes=list?[...list.querySelectorAll('input')]:[];
+  const active=()=>modal.open&&modal.contains(send);
+  const selected=()=>boxes.flatMap((box,i)=>box.checked?[i]:[]);
+  function snapshot() {
+    if((liveConfig&&cfg!==state.config)||(liveFiles&&files!==state.materials))return null;
+    const indices=selected();
+    if((extract&&!indices.length)||indices.some(i=>!files[i]))return null;
+    const mats=indices.map(i=>({name:files[i].name,text:files[i].text}));
+    return JSON.stringify({...(test?{}:base()),task,config:cfg,redact:true,materials:mats});
+  }
+  let revision=0, reviewed=null, original=null, edited=false, lastOverride;
+  function invalidate() {
+    revision++;
+    reviewed=null;
+    ack.checked=false;
+    ack.disabled=send.disabled=true;
+    status.className='hint grow';
+  }
+  function clearPreview(reason='') {
+    invalidate();
+    original=null;
+    lastOverride=undefined;
+    edited=false;
+    details.hidden=preludeArea.hidden=true;
+    target.textContent=prelude.textContent=body.value='';
+    body.readOnly=test;
+    if(reset)reset.hidden=true;
+    const total=selected().length;
+    if(list)el('sendCount').textContent='已选 '+total+' / '+boxes.length;
+    if(all)all.textContent=total===boxes.length?'取消全选':'全选';
+    preview.innerHTML=icon('Eye')+'在本机预览';
+    preview.disabled=extract&&!total;
+    status.textContent=reason||(preview.disabled?'请先勾选至少一份材料。':'请先在本机预览完整内容。');
+  }
+  const changed=()=>clearPreview('内容或配置已变化，请重新核对并预览。');
+  function current() {
+    return active()&&reviewed&&!details.hidden&&!body.hidden&&!target.hidden&&
+      body.value===reviewed.body&&target.textContent===reviewed.target&&
+      prelude.textContent===reviewed.prelude&&preludeArea.hidden===!reviewed.prelude&&
+      (!reviewed.prelude||!prelude.hidden)&&snapshot()===original;
+  }
+  boxes.forEach(box=>box.checked=false);
+  if(list)list.onchange=()=>clearPreview();
+  if(all)all.onclick=()=>{
+    const check=!boxes.every(box=>box.checked);
+    boxes.forEach(box=>box.checked=check);
+    clearPreview();
   };
-  list.onchange();
-  modal.querySelector('#sendBack').onclick=()=>closeModal();
+  if(reset)reset.onclick=()=>{clearPreview();preview.click();};
+  body.oninput=()=>{
+    if(test||details.hidden){changed();return;}
+    invalidate();
+    edited=true;
+    body.readOnly=false;
+    reset.hidden=false;
+    heading.textContent='编辑中的发送副本';
+    preview.disabled=!body.value.trim();
+    status.textContent=preview.disabled?'发送副本不能为空。':'副本已编辑，请点击重新预览，系统将再次脱敏。';
+  };
+  clearPreview();
+  preview.onclick=async()=>{
+    if(preview.disabled||!active())return;
+    const key=snapshot();
+    if(!key||(original!==null&&key!==original)){changed();return;}
+    const data=JSON.parse(key);
+    if(edited){
+      if(!body.value.trim())return;
+      data.override=body.value;
+    }else if(lastOverride!==undefined)data.override=lastOverride;
+    invalidate();
+    const id=revision, valid=()=>id===revision&&active();
+    const prior=body.value;
+    preview.disabled=body.readOnly=true;
+    status.textContent='正在本机生成预览…';
+    try{
+      const result=await api('preview',data);
+      if(!valid())return;
+      if(key!==snapshot()||prior!==body.value){changed();return;}
+      const ticket=result?.ticket;
+      if(![result?.body,result?.target,ticket?.proof].every(s=>typeof s==='string'&&s.trim())||
+         !Number.isInteger(ticket.stamp)||
+         !Number.isInteger(result.masked)||result.masked<0||
+         (result.prelude!=null&&typeof result.prelude!=='string'))throw Error('预览内容不完整，请重试。');
+      body.value=result.body;
+      if(body.value!==result.body)throw Error('预览文字无法完整显示，请检查换行格式。');
+      target.textContent=result.target;
+      prelude.textContent=result.prelude||'';
+      preludeArea.hidden=!result.prelude;
+      heading.textContent=test?'固定测试指令':'完整业务提示词';
+      details.hidden=false;
+      body.scrollTop=0;
+      preview.innerHTML=icon('Eye')+'重新预览';
+      status.textContent='正文共 '+Array.from(result.body).length.toLocaleString()+' 字符，本次遮盖 '+result.masked.toLocaleString()+' 处。';
+      original=key;
+      edited=false;
+      lastOverride=data.override;
+      reviewed={body:result.body,target:result.target,prelude:result.prelude||'',ticket};
+      ack.disabled=false;
+      details.scrollIntoView({block:'nearest'});
+    }catch(e){
+      if(!valid())return;
+      invalidate();
+      body.readOnly=test;
+      preview.disabled=false;
+      status.className='red small grow';
+      status.textContent=e.message||'本机预览失败，请重试。';
+    }finally{
+      if(valid()){preview.disabled=false;body.readOnly=test;}
+    }
+  };
+  ack.onchange=()=>{
+    send.disabled=true;
+    if(!ack.checked)return;
+    if(ack.disabled||!current()){changed();return;}
+    send.disabled=false;
+  };
+  el('sendBack').onclick=()=>closeModal();
   send.onclick=()=>{
-    const chosen=selected();
-    if(extract && !chosen.length) return;
+    if(send.disabled||ack.disabled||!ack.checked||!active())return;
+    if(!current()){changed();return;}
+    const mats=JSON.parse(original).materials, proof={ticket:reviewed.ticket};
+    if(lastOverride!==undefined)proof.override=lastOverride;
+    invalidate();
     closeModal();
-    return onSend(chosen);
+    return onSend(mats,proof);
   };
 }
+
 
 function b64(bytes){
  let text='';for(let i=0;i<bytes.length;i+=24576)text+=String.fromCharCode(...bytes.subarray(i,i+24576));
@@ -507,15 +805,30 @@ async function importFiles(files,kind){
  for(const f of files){
   if(f.size>30*1024*1024)throw Error(f.name+' 超过 30 MB。');
   const data=b64(new Uint8Array(await f.arrayBuffer()));
-  const doc=await busy('正在读取 '+f.name,()=>api('import',{name:f.name,data,kind:kind==='template'?'template':'material'}));
-  if(kind==='template'){
-   state.template={name:f.name,data,inventory:doc.inventory,map:{},manual:{},positions:[]};dirty();
-   messages.push('已识别模板。第 5 步可检查占位符、对应栏目和空白位置。')
+  const doc=await busy('正在读取 '+f.name,()=>api('import',{name:f.name,data,kind:['template','reference'].includes(kind)?kind:'material'}));
+  if(kind==='material'){
+   const same=state.imports.get(doc.fingerprint)||state.materials.find(d=>d.fingerprint===doc.fingerprint)?.name;
+   if(same){messages.push(f.name+' 与已导入的 '+same+' 内容完全相同，已跳过。');continue}
+   if(state.materials.some(d=>d.name===doc.name)||[...state.imports.values()].includes(doc.name)){
+    const old=doc.name;doc.name=old+'（版本 '+doc.fingerprint.slice(0,8)+'）';
+    messages.push(old+' 同名但内容有变化，已单独保留。')
+   }
+  }
+  if(kind==='reference'){
+   setPlan(doc,true);await needsDialog();return
+  }else if(kind==='template'){
+   popup('确认报告用途',`<div class="stack">${note('空白模板会保留原格式和未替换的原文。若文件含历史客户数据、批注或示例，请只提取结构，按通用模板导出。',true)}
+     <b>${esc(f.name)} · 识别到 ${doc.needs.length} 项资料要求</b>
+     <button id="structureOnly" class="primary">只提取结构，不沿用原文</button>
+     <button id="blankOnly">已核实为空白模板，保留原格式</button></div>`);
+   $('#structureOnly').onclick=()=>{setPlan(doc,true);needsDialog().catch(errorBox)};
+   $('#blankOnly').onclick=()=>{state.template={name:f.name,data,inventory:doc.inventory,map:{},manual:{},positions:[]};setPlan(doc,false);needsDialog().catch(errorBox)};
+   return
   }else if(kind==='restore'){
    if(!doc.case)throw Error('请选择“保存案卷”生成的 JSON 文件。');
    setCase(doc.case);dirty(false);state.step=1
   }else if(doc.case){
-   const n=mergeFields(doc.case,f.name);messages.push(f.name+' 已导入对应栏目。'+(n?`有 ${n} 项差异，请在“核对事项”中确认。`:''))
+   const n=mergeFields(doc.case,doc.name);state.imports.set(doc.fingerprint,doc.name);messages.push(f.name+' 已导入对应栏目。'+(n?`有 ${n} 项差异，请在“核对事项”中确认。`:''))
   }else{
    state.materials.push(doc);dirty()
   }
@@ -573,10 +886,10 @@ async function sendToModel(task){
  if(task==='extract'&&!state.materials.length)throw Error('请先添加原始材料。配套表与案卷 JSON 已直接导入，无须再次提取。');
  emptyRows();
  if(task==='draft'&&state.mode!=='report'&&(!state.case.审批反馈.length||state.case.审批反馈.some(q=>!nonempty(q.问题原文))))throw Error('请先录入审批问题原文。');
- confirmModel(task,state.materials,async mats=>{
+ confirmModel(task,state.materials,async (mats,proof)=>{
   try{
    const before=copy(state.case);
-   const r=await busy(task==='extract'?'正在提取材料':'正在起草复核稿',()=>api('model',{...base(),task,config:state.config,confirmed:true,materials:mats.map(({name,text})=>({name,text}))}));
+   const r=await busy(task==='extract'?'正在提取材料':'正在起草复核稿',()=>api('model',{...base(),task,config:state.config,redact:true,...proof,confirmed:true,materials:mats.map(({name,text})=>({name,text}))}));
    if(task==='extract'){
     let n=mergeFields(r.case,modelName()+' 提取结果');state.prev=null;await go(1);
     if(r.reviewOnly){popup('仅收到核对提示',note('本次未提取到业务字段，请核对原件。'+r.case.核对事项.join(' '),true)+btn('close','返回录入','','primary'));return}
@@ -588,9 +901,9 @@ async function sendToModel(task){
  })
 }
 function help(){
- popup('使用说明',`<div class="stack"><ol><li>选择企业授信或项目贷款。首次使用可载入虚构示例，或下载配套 Excel 录入表。</li><li>将财报、征信报告、可研或审批意见拖进页面。配套表直接导入，其他材料请先查看提取文字，再选模型提取，或对照原件手工录入。</li><li>按栏目核实来源、单位和期间。项目贷款另录投资、资金到位和分期现金流，反馈业务需提供问题原文。</li><li>查看本地计算结果，处理异常。选择模型撰写后复核分析段落和各条答复，也可以全程手写。</li><li>导出 Word 与核对清单。行内 Word 模板可写 {{企业名称}} 等占位符，或在导出时指定空栏。</li></ol>
- ${note('保存案卷只导出结构化字段、分析和回复。附件原文、模板和连接参数不随案卷保存，关闭前请保管原件。案卷文件含业务信息，请存入受控位置。',true)}
- <small>工作台不代替调查和审批。连接测试不发送案卷。按需选择 Codex、豆包、WorkBuddy 或兼容接口，无须安装所有客户端。</small></div>`)
+ popup('使用说明',`<div class="stack"><ol><li>先选空白模板或已有报告，核对所需资料。旧报告只识别结构，沿用通用格式。没有文件也可使用通用模板。</li><li>将财报、征信报告、可研或审批意见拖进页面。配套表直接导入，其他材料请先查看提取文字，再选模型提取，或对照原件手工录入。</li><li>按栏目核实来源、单位和期间。项目贷款另录投资、资金到位和分期现金流，反馈业务需提供问题原文。</li><li>查看本地计算结果，处理异常。可手写或用本地规则补齐空白分析和回复。模型使用前请核对服务与完整脱敏副本，编辑后重新预览。</li><li>导出 Word 与核对清单。行内 Word 模板可写 {{企业名称}} 等占位符，或在导出时指定空栏。</li></ol>
+ ${note('保存案卷只导出结构化字段、分析和回复。附件原文、模板、栏目调整、未引用的公开查询和连接参数不随案卷保存，关闭前请保管原件并导出核对清单。案卷文件含业务信息，请存入受控位置。',true)}
+ <small>工作台不代替调查和审批。公开检索须单独授权，结果先核实再引用。本地规则不调用模型。脱敏可能遗漏，不能保证匿名。连接测试不发送案卷。按需选择 Codex、豆包、WorkBuddy 或兼容接口，无须安装所有客户端。</small></div>`)
 }
 async function action(act){
  const [cmd,param]=act.split(':'),i=Number(param);
@@ -606,11 +919,16 @@ async function action(act){
    if(state.dirty||state.isExample||state.materials.length||state.case.企业与申请.企业名称)askConfirm(cmd==='example'?'载入虚构示例？':'新建案卷？','当前资料将移出页面，尚未保存的修改会丢失。',run);
    else await run();break
   }
-  case 'restore':case 'upload':case 'template':{
+  case 'restore':case 'upload':case 'template':case 'reference':{
    const click=()=>$(cmd==='upload'?'#material':'#'+cmd).click();
    if(cmd==='restore'&&state.dirty)askConfirm('打开其他案卷？','打开成功后将替换当前案卷。请先确认已经保存需要的内容。',click);else click();break
   }
-  case 'untpl':state.template=null;dirty();render();break;
+  case 'unplan':case 'untpl':state.needs=[];state.needStatus=[];state.planType='';state.template=null;dirty();render();break;
+  case 'needs':await needsDialog();break;
+  case 'needEdit':editNeed(i);break;
+  case 'locate':await locateNeed(i);break;
+  case 'public':publicDialog();break;
+  case 'adopt':adoptPublic(i);break;
   case 'type':if(state.type!==param){state.type=param;dirty();render()}break;
   case 'view':{const f=state.materials[i];popup(f.name,`<div class="stack">${(f.warnings||[]).map(x=>note(x,true)).join('')}<label class="field"><span>查看或修正提取文字</span><textarea rows="14" id="reviewText">${esc(f.text)}</textarea></label>${btn('editText:'+i,'更新材料','','primary')}</div>`,true);break}
   case 'editText':state.materials[i].text=$('#reviewText').value;dirty();closeModal();render();break;
@@ -620,17 +938,31 @@ async function action(act){
    popup('粘贴材料',`<div class="stack"><label class="field"><span>来源</span><input id="pname" placeholder="如 2025 年审计报告第 3 页"></label><label class="field"><span>材料内容</span><textarea rows="9" id="ptext" placeholder="可粘贴财报文字、情况说明或审批原文"></textarea></label>${btn('pasteDone','添加材料','Plus','primary')}</div>`);break;
   case 'pasteDone':{
    const text=$('#ptext').value.trim();if(!text){$('#ptext').focus();return}
+   if(state.materials.some(d=>d.text===text)){toast('这段文字已导入，已跳过。');return}
    state.materials.push({name:$('#pname').value.trim()||'粘贴文字 '+(state.materials.length+1),text,warnings:[]});dirty();closeModal();render();break
   }
   case 'xlsx':await saveFiles([await api('xlsx')]);break;
   case 'saveCase':{
    emptyRows();const f={name:'授信案卷.json',data:b64(new TextEncoder().encode(JSON.stringify(state.case,null,2)))};
-   if(await saveFiles([f])){dirty(false);toast('已导出案卷字段。请另存附件原件、模板及未提取的文字。')}break
+   if(await saveFiles([f])){dirty(false);toast('已保存案卷字段。模板、资料清单设置、原始附件和检索记录须另存。')}break
   }
   case 'step':await go(i);break;
   case 'manual':await go(1);break;
   case 'back':await go(state.step-1);break;
   case 'next':emptyRows();await go(state.step+1);break;
+  case 'rules':{
+   emptyRows();
+   const prior=copy(state.case);
+   const r=await busy('正在本机按规则补充空白段落',()=>api('localDraft',base()));
+   state.prev=prior;state.case=r.case;state.hasDraft=true;dirty();await go(3);
+   toast('本地规则起草已完成。原有文字保持不变，请复查数字与依据。');break
+  }
+  case 'markReview':{
+   if(state.reviewedAt){state.reviewedAt=null;state.outputs=null;state.lastPath='';render();break}
+   askConfirm('记录本版人工复核？','请确认已对照原件核查数据、文字、出处与待补事项。记录仅保留在本页和本次导出的核对清单中，修改后失效，不能代替审批。',()=>{
+     state.reviewedAt=new Date().toISOString();state.stale=false;state.outputs=null;state.lastPath='';render()
+   });break
+  }
   case 'extract':case 'draft':await sendToModel(cmd);break;
   case 'undo':if(state.prev){state.case=state.prev;state.prev=null;dirty();await go(3)}break;
   case 'questions':state.tab='审批反馈';await go(1);break;
@@ -639,7 +971,7 @@ async function action(act){
    if(state.template&&state.mode!=='feedback'&&!state.template.mapped){mapping();return}
    const tmpl=state.template?{...state.template,inventory:undefined,mapped:undefined}:null;
    if(tmpl&&state.mode!=='feedback'&&!tmpl.positions.length&&!state.template.inventory.some(p=>p.fields.length))throw Error('请先为至少一个空栏设置对应字段，或使用通用模板。');
-   state.outputs=await busy('正在生成 Word 与核对清单',()=>api('export',{...base(),template:state.mode==='feedback'?null:tmpl}));
+   state.outputs=await busy('正在生成 Word 与核对清单',()=>api('export',{...base(),reviewedAt:state.reviewedAt,needs:state.needs,publicLog:state.publicLog,template:state.mode==='feedback'?null:tmpl}));
    render();state.lastPath=await saveFiles(state.outputs.files);
    if(state.lastPath){render();toast('文件已导出。请在提交前对照原始资料复核。')}break
   }

@@ -54,9 +54,11 @@ class WorkflowTests(unittest.TestCase):
         return {f["name"]: unpack(f) for f in response["files"]}
 
     def model(self, task="draft", **options):
-        return desktop.dispatch("model", {
-            **self.payload, "task": task, "confirmed": True, **options,
-        })
+        base = self.payload if task != "test" else {}
+        data = {**base,"task":task,"config":{"provider":"codex"},"redact":True, **options}
+        confirmed=data.pop("confirmed",True)
+        preview=desktop.dispatch("preview",data,nonce="fake")
+        return desktop.dispatch("model",{**data,"ticket":preview["ticket"],"confirmed":confirmed},nonce="fake")
 
     def test_case_round_trip_and_non_case_json(self):
         result = upload("复核案卷.json", json.dumps(self.case).encode())

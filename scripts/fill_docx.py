@@ -4,6 +4,7 @@ import io
 import json
 import re
 from pathlib import Path
+from urllib.parse import unquote
 from zipfile import ZipFile, BadZipFile
 
 from lxml import etree as ET
@@ -13,6 +14,88 @@ SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 TOKEN = re.compile(r"\{\{([^{}\r\n\t\ufffc]+)\}\}")
 TARGET = re.compile(r"word/(document|header\d*|footer\d*)\.xml")
 PROTECTED = {W + t for t in ("ins", "del", "moveFrom", "moveTo", "sdt", "txbxContent", "hyperlink", "fldSimple")}
+OFFLINE_ERROR = "为保持离线，模板不能包含外链、嵌入对象、宏或不支持的域。请用本地副本移除这些内容，或改用通用模板。"
+LOCAL_FIELDS = {"PAGE", "NUMPAGES", "SECTION", "SECTIONPAGES", "PAGEREF", "REF",
+                "TOC", "SEQ", "STYLEREF", "DATE", "TIME", "CREATEDATE", "SAVEDATE"}
+
+
+def _check_field(code):
+    # A field command may be split across runs. Only allow local commands.
+    tokens = code.strip().split(None, 1)
+    if not tokens or tokens[0].upper() not in LOCAL_FIELDS:
+        raise ValueError(OFFLINE_ERROR)
+
+
+def _check_part(root):
+    fields = []
+    for node in root.iter():
+        if not isinstance(node.tag, str):
+            continue
+        tag = ET.QName(node).localname.lower()
+        if tag in {"oleobject", "object", "control", "altchunk", "attachedtemplate", "subdoc",
+                   "mailmerge", "webextension", "externaldata", "include", "script", "foreignobject"}:
+            raise ValueError(OFFLINE_ERROR)
+        attrs = {ET.QName(k).localname.lower(): v.strip() for k, v in node.attrib.items()}
+        if tag == "relationship":
+            kind = attrs.get("type", "").rsplit("/", 1)[-1].lower()
+            if (attrs.get("targetmode", "internal").lower() != "internal" or
+                    kind in {"attachedtemplate", "oleobject", "package", "control", "afchunk",
+                             "vbaproject", "externallink", "webextension", "subdocument"}):
+                raise ValueError(OFFLINE_ERROR)
+        for key in ("src", "href", "target", "link"):
+            if key in attrs:
+                address = unquote(attrs[key]).strip().replace("\\", "/")
+                if ":" in address or address.startswith("//"):
+                    raise ValueError(OFFLINE_ERROR)
+        if tag == "fldsimple":
+            _check_field(attrs.get("instr", ""))
+        elif tag == "fldchar":
+            kind = attrs.get("fldchartype", "").lower()
+            if kind == "begin":
+                fields.append([])
+            elif kind == "end":
+                if not fields:
+                    raise ValueError(OFFLINE_ERROR)
+                _check_field("".join(fields.pop()))
+        elif tag in {"instrtext", "delinstrtext"}:
+            if not fields or tag == "delinstrtext":
+                raise ValueError(OFFLINE_ERROR)
+            fields[-1].append(node.text or "")
+    if fields:
+        raise ValueError(OFFLINE_ERROR)
+
+
+def _check_offline_template(src):
+    # The output copies unchanged ZIP members, including settings and headers.
+    # Inspect them all before writing any document, even for direct CLI calls.
+    entries = src.infolist()
+    if (len(entries) > 3000 or sum(item.file_size for item in entries) > 90 * 1024**2 or
+            len({item.filename.lower() for item in entries}) != len(entries)):
+        raise ValueError("模板结构重复或过大，请换用简化的 DOCX 模板。")
+    for entry in entries:
+        name = unquote(entry.filename).lower().replace("\\", "/")
+        if (entry.flag_bits & 1 or name.startswith("/") or ".." in name.split("/") or
+                any(s in "/"+name for s in ("/embeddings/", "/activex/", "/webextensions/", "vbaproject"))):
+            raise ValueError(OFFLINE_ERROR)
+        if not name.endswith((".rels", ".xml", ".vml", ".svg")):
+            continue
+        if entry.file_size > 30 * 1024**2:
+            raise ValueError("模板组件过大，请换用简化的 DOCX 模板。")
+        data = src.read(entry)
+        if b"<!DOCTYPE" in data.replace(b"\0", b"").upper():
+            raise ValueError(OFFLINE_ERROR)
+        root = ET.fromstring(data, ET.XMLParser(resolve_entities=False, no_network=True))
+        if root.getroottree().docinfo.doctype:
+            raise ValueError(OFFLINE_ERROR)
+        if name == "[content_types].xml":
+            for part in root:
+                value = part.get("ContentType", "").lower()
+                if any(token in value for token in ("macroenabled", "vbaproject", "activex", "oleobject")):
+                    raise ValueError(OFFLINE_ERROR)
+        elif name.endswith(".svg"):
+            if re.search(r"@import|url\(\s*['\"]?(?!#)", "".join(root.itertext()), re.I):
+                raise ValueError(OFFLINE_ERROR)
+        _check_part(root)
 
 
 def _paragraphs(root, part):
@@ -21,6 +104,9 @@ def _paragraphs(root, part):
         ident = f"{part}:p{n}"
         cell = next(p.iterancestors(W + "tc"), None)
         info = {"id": ident}
+        style = p.find(W+"pPr/"+W+"pStyle")
+        if style is not None and re.fullmatch(r"(?:Heading|标题)\s*[1-9]?",style.get(W+"val",""),re.I):
+            info["heading"]=True
         if cell is not None:
             row = cell.getparent()
             table = row.getparent()
@@ -105,7 +191,7 @@ def _position(info, item):
     raise ValueError(f"{info['id']} 请指定空白段、冒号结尾的标签或唯一的空白线")
 
 
-def _process(template_path, output_path=None, values=None, positions=None):
+def _process(template_path, output_path=None, values=None, positions=None, *, text_only=False):
     scan = output_path is None
     if not scan:
         if not isinstance(values, dict) or not all(isinstance(k, str) for k in values):
@@ -122,6 +208,8 @@ def _process(template_path, output_path=None, values=None, positions=None):
     with ZipFile(template_path) as src:
         if "word/document.xml" not in src.namelist():
             raise ValueError("文件中找不到 Word 正文")
+        if not (scan and text_only):
+            _check_offline_template(src)
         for name in src.namelist():
             match = TARGET.fullmatch(name)
             if not match:
@@ -178,8 +266,9 @@ def fill(template_path, output_path, values, positions=None):
     return _process(template_path, output_path, values, positions)["missing"]
 
 
-def inspect(template_path):
-    return _process(template_path)
+def inspect(template_path, *, text_only=False):
+    """Only evidence extraction may discard all non-text parts without copying."""
+    return _process(template_path, text_only=text_only)
 
 
 def main():

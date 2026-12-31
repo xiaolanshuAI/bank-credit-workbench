@@ -122,6 +122,7 @@ private struct ExportFile {
 private final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandlerWithReply {
     private var window: NSWindow!
     private var web: WKWebView!
+    private var pendingPreview: String?
     private var running: [UUID:Job] = [:]
     private var destinations = Set<String>()
     private var dirty = false
@@ -190,6 +191,7 @@ private final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, 
         NSApp.mainMenu = main
     }
     private func stopJobs() {
+        pendingPreview=nil
         running.values.forEach { $0.cancel() }
     }
     private func confirmClose() -> Bool {
@@ -275,10 +277,15 @@ private final class Desktop: NSObject, NSApplicationDelegate, NSWindowDelegate, 
             replyHandler(["cancelled":running.count],nil)
         default:
             let id = UUID()
+            let preparing = action == "preview" || action == "lookupPreview"
+            if preparing { pendingPreview = UUID().uuidString + UUID().uuidString }
+            let proof = (action == "model" || action == "lookup" || preparing) ? pendingPreview : nil
+            if !preparing && action != "needStatus" { pendingPreview = nil }
+            let request: Dict = ["action":action,"payload":payload,"hostNonce":proof ?? ""]
             let job = Job()
             running[id] = job
             DispatchQueue.global(qos:.userInitiated).async {
-                let result = Result { try job.execute(params) }
+                let result = Result { try job.execute(request) }
                 DispatchQueue.main.async {
                     self.running.removeValue(forKey:id)
                     switch result {

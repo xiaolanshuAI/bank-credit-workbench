@@ -132,11 +132,14 @@ def _open(url, token, body=None, conn=None, stream=False):
     return urllib.request.build_opener(_NoRedirect()).open(req, timeout=120 if stream else 35)
 
 
+TASK_START = {"name": "授信资料分析", "prompt": "准备接收文本分析任务。请等待下一条指令。"}
+
+
 def _task(token, task_id=""):
     # Use a generic title and initial state. The actual evidence is sent once,
     # in session/prompt after the dedicated session is connected.
     url = _TASKS + ("/" + task_id if task_id else "")
-    body = None if task_id else {"name": "授信资料分析", "prompt": "准备接收文本分析任务。请等待下一条指令。"}
+    body = None if task_id else TASK_START
     with _open(url, token, body) as res:
         obj = json.loads(res.read(1024 * 1024))
     if obj.get("code", 0) != 0:
