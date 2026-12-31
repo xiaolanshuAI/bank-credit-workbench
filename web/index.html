@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer"><meta http-equiv="Content-Security-Policy" content="default-src 'none';script-src 'self';style-src 'self';connect-src 'self';img-src 'self' data: blob:;object-src 'none';base-uri 'none';form-action 'none'">
+<title>授信报告与反馈</title><link rel="stylesheet" href="style.css">
+<script src="icons.js" defer></script><script src="app.js" defer></script></head>
+<body>
+<aside>
+ <div class="brand"><svg width="40" height="40" viewBox="0 0 42 42" fill="none" aria-hidden="true"><rect width="42" height="42" rx="12" fill="#6FE4C2"/><path d="M9 16 21 9 33 16M10 32H32M13 20V27M21 20V27M29 20V27" stroke="#112D36" stroke-width="3.3" stroke-linecap="round" stroke-linejoin="round"/></svg>
+ <div><b>授信报告与反馈</b><small>CREDIT DESK</small></div></div>
+ <div class="eyebrow">业务流程</div><nav id="steps"></nav>
+ <div class="sidefoot" id="tools"></div>
+</aside>
+<div id="workspace">
+<header id="top"></header>
+<main id="main"><section class="initial">正在准备本地工作台…</section></main>
+<footer id="bottom"></footer>
+</div>
+<dialog id="modal"></dialog><div id="toast" role="status"></div>
+<input id="material" type="file" multiple accept=".docx,.xlsx,.txt,.csv,.json,.pdf,.md,.jpg,.jpeg,.png" hidden>
+<input id="template" type="file" accept=".docx" hidden><input id="restore" type="file" accept=".json" hidden>
+</body></html>

@@ -1,0 +1,4 @@
+interface:
+  display_name: "授信报告与反馈"
+  short_description: "按银行模板编写企业授信与项目贷款调查报告，逐条回复审批意见"
+  default_prompt: "请用 $bank-credit-report 根据上传的财报、征信及相关资料编写企业授信或项目贷款调查报告，逐条回复审批意见，列出待补材料。"
