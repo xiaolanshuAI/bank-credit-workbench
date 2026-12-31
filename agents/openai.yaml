@@ -1,4 +1,4 @@
 interface:
   display_name: "授信报告与反馈"
   short_description: "按银行模板编写企业授信与项目贷款调查报告，逐条回复审批意见"
-  default_prompt: "请用 $bank-credit-report 打开授信报告与反馈本机工作台。先选空白模板或旧报告，根据栏目提示补件，再核算并导出复核稿。默认不联网。"
+  default_prompt: "请用 $bank-credit-report 打开授信报告与反馈本机工作台。先确认企业名称或营业执照，再选空白模板或旧报告，按缺项导入财报和征信，再核算并导出复核稿。默认不联网。"

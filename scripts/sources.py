@@ -193,13 +193,9 @@ def _ocr(image):
     base=Path(__file__).resolve().parent
     options=(base.parent.parent/"MacOS"/"vision-ocr",base/"vision-ocr")
     exe=next((p for p in options if p.is_file() and os.access(p,os.X_OK)),None) if sys.platform=="darwin" else None
-    tess=shutil.which("tesseract")
-    if not tess and sys.platform=='win32' and os.getenv('ProgramFiles'):
-        default=Path(os.environ['ProgramFiles'])/'Tesseract-OCR'/'tesseract.exe'
-        if default.is_file():
-            tess=str(default)
-    if exe is None and not tess:
-        raise ValueError("未找到本地 OCR 组件，请安装含简体中文语言包的 Tesseract，或改用文字版 PDF。")
+    tess=shutil.which("tesseract") if sys.platform!="win32" else None
+    if exe is None and not tess and sys.platform!="win32":
+        raise ValueError("未找到本地 OCR 组件，请核对原件或改用文字版 PDF。")
     if image.width*image.height>42000000:
         raise ValueError("图片超过 4200 万像素，请缩小后重试。")
     image.thumbnail((3400,3400))
@@ -216,6 +212,9 @@ def _ocr(image):
             stderr=subprocess.DEVNULL,timeout=28,check=True,
             creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0)).stdout
     parts=[]
+    if sys.platform=="win32":
+        import windows_ocr
+        return windows_ocr.read(buf.getvalue())
     if exe is not None:
         try:
             parts=json.loads(command([str(exe)]))

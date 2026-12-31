@@ -100,3 +100,17 @@ dialog::backdrop{background:#0a202d65;backdrop-filter:blur(2px)}
 .needs{padding:12px 16px}
 #pubPlan small{overflow-wrap:anywhere}
 @media(min-width:930px) and (max-height:780px){.planbar{padding:13px 17px}.drop{min-height:106px}.drop svg{height:25px}.drop small{font-size:12px}.pagetitle{margin-bottom:14px}.sidefoot{padding:8px 0 12px}.sidefoot button{min-height:33px}}
+.identity,.waiting{margin-bottom:16px}
+.identity .split{margin:17px 0}
+.identity .entry{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:10px;margin:16px 0 8px}
+.identity input{min-width:0}
+.index{display:inline-block;font-size:13px;color:#087366;letter-spacing:.04em;background:#e7f6f2;line-height:26px;padding:0 8px;margin-right:10px;border-radius:7px;vertical-align:1px}
+.nextcards .card{padding:20px}.nextcards p{margin-left:44px}
+input[readonly]{background:#f2f6f6;color:#415963}
+input[data-candidate]{min-width:0}
+.scan{margin-top:8px;max-height:46vh;overflow:auto;border-radius:7px;border:1px solid var(--line)}
+.scan img{width:100%;display:block}.scan.full img{width:auto;max-width:none}
+.excerpt,.hints{max-height:180px;overflow:auto}
+.hints{padding:10px 13px;color:#81551c;background:#fff7e9;border-radius:7px}
+.waiting small{display:block}.waiting .grow,.field small{overflow-wrap:anywhere}
+@media(max-width:780px){.identity .entry{grid-template-columns:1fr 1fr}.identity input{grid-column:span 2}.nextcards{grid-template-columns:1fr}}

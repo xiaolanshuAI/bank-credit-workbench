@@ -1,4 +1,4 @@
-"""Two fixed public lookups. The caller obtains consent to describe() before each lookup()."""
+"""Fixed public lookups. The caller obtains consent to describe() before each lookup()."""
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from html import unescape
@@ -13,6 +13,9 @@ _CN = "https://www.cninfo.com.cn/new/hisAnnouncement/query"
 _STATIC = "https://static.cninfo.com.cn/"
 _INDICATOR = "NY.GDP.MKTP.KD.ZG"
 _WB = "https://api.worldbank.org/v2/country/CHN/indicator/" + _INDICATOR
+_GLEIF = "https://api.gleif.org/api/v1/lei-records"
+_LEI = re.compile(r"[A-Z0-9]{18}[0-9]{2}")
+_USCC = re.compile(r"[159Y][0-9A-HJ-NPQRTUWXY][0-9]{6}[0-9A-HJ-NPQRTUWXY]{10}")
 _CHINA = timezone(timedelta(hours=8))
 _LIMIT = 1024 * 1024
 _TIMEOUT = 10
@@ -36,10 +39,39 @@ def _unsafe(text):
                 or any(unicodedata.category(ch) in ("Cf", "Cc", "Zl", "Zp", "Cs") for ch in text))
 
 
+def _legal_name(value):
+    """Keep the GLEIF search separate from application text. No fuzzy matching."""
+    if not isinstance(value,str) or len(value)>120 or _unsafe(value):
+        return ""
+    name = " ".join(unicodedata.normalize("NFKC",value).split())
+    compact = name.replace(" ","")
+    if (not 3 <= len(compact) <= 120 or re.search(
+            r"\d{5}|附件|申请|报告|合同|审批|征信|授信|借款|贷款|逾期|账号|账户|流水|金额|年利率|"
+            r"万元|亿元|期限|额度|担保人|手机号|身份证|信用代码|联系人|反馈|财报|财务数据|余额|密码|"
+            r"account|customer|loan|creditreport|attachment|password|apikey|token|passport|[0-9]+(?:元|万|亿|个月)",
+            compact,re.I)):
+        return ""
+    if re.search(r"[\u3400-\u9fff]",name):
+        if (not re.fullmatch(r"[\u3400-\u9fffA-Za-z0-9()·& \-]+",name)
+                or not re.search(r"(?:公司|集团|银行|分行|基金会|商行|合作社|事务所|中心|工厂|合伙企业(?:\(有限合伙\))?)$",name)
+                or re.search(r"公司.+(?:公司|银行|集团)$",name)):
+            return ""
+    elif not re.fullmatch(r"[A-Za-z][A-Za-z0-9&'() .\-]*(?:, (?:N\.A\.|Ltd\.?|Inc\.?|LLC|PLC))?",name,re.I):
+        return ""
+    return name
+
+
 def describe(source, term):
     """Validate locally. No files, credentials, case fields or URLs are accepted as input."""
     if not isinstance(term, str):
-        raise ValueError("请单独输入证券简称、证券代码或指标年份。")
+        raise ValueError("请单独输入证券简称、证券代码、企业法定名称或指标年份。")
+    if source=="gleif":
+        term=_legal_name(term)
+        if not term:
+            raise ValueError("仅输入一个企业法定名称，不要附加业务内容、附件、联系方式或代码。")
+        query = urlencode({"filter[entity.legalName]":term,"page[number]":1,"page[size]":5})
+        url = _GLEIF+"?"+query
+        return dict(source=source,term=term,target=url,agency="全球法人识别编码基金会（GLEIF）",request=url)
     term = term.strip()
     if source == "cninfo":
         if not (_CODE.fullmatch(term) or _NAME.fullmatch(term)) or _unsafe(term) or re.search(
@@ -53,7 +85,7 @@ def describe(source, term):
             raise ValueError("请单独输入 1960 年至今的一个四位年份。")
         url = _WB + "?format=json&date=" + term
         return dict(source=source, term=term, target=url, agency="世界银行", request=url)
-    raise ValueError("仅支持巨潮资讯网公告和世界银行中国实际 GDP 增长率。")
+    raise ValueError("仅支持巨潮资讯网公告、GLEIF 法人登记记录和世界银行中国实际 GDP 增长率。")
 
 
 def _fetch(plan):
@@ -202,20 +234,57 @@ def _cninfo(data, term, add):
         add("本页未找到与查询词精确匹配的公告主体，请核对证券代码或简称。")
 
 
+def _gleif(data, term, add):
+    """Accept one verified record identifier. Ignore response-supplied URLs and extra prose."""
+    if not isinstance(data,dict) or not isinstance(data.get("data"),list) or data.get("errors"):
+        raise ValueError("登记结果格式异常。")
+    rows=data["data"]
+    if not rows:
+        return add("未匹配到该法定名称的 LEI 记录，不能据此判断企业是否存在。")
+    meta=data.get("meta") or {}
+    pages=meta.get("pagination") or {}
+    if (len(rows)!=1 or (data.get("links") or {}).get("next") or
+            any(str(count)!="1" for count in (pages.get("total",1),pages.get("lastPage",1),
+                                               meta.get("total",1),pages.get("currentPage",1)))):
+        return add("GLEIF 返回多条记录或分页不一致，请核实名称与主体后重查。")
+    row=rows[0]
+    attrs=row.get("attributes") or {}
+    lei=row.get("id")
+    if (row.get("type")!="lei-records" or not isinstance(lei,str)
+            or not _LEI.fullmatch(lei) or attrs.get("lei")!=lei):
+        return add("记录编号与 LEI 缺失或不一致，无法生成可靠的原文链接。")
+    entity=attrs.get("entity") or {}
+    name=_legal_name((entity.get("legalName") or {}).get("name"))
+    if not name or name.casefold()!=term.casefold():
+        return add("法定名称与查询词不完全匹配，请核实企业全称。")
+    url=_GLEIF+"/"+lei
+    jurisdiction=entity.get("jurisdiction")
+    if (not isinstance(jurisdiction,str) or not re.fullmatch(r"[A-Z]{2}(?:-[A-Z0-9]{1,3})?",jurisdiction)
+            or entity.get("status")!="ACTIVE" or (attrs.get("registration") or {}).get("status")!="ISSUED"):
+        return add("登记辖区、主体状态或 LEI 注册状态待核，暂不引用。",url)
+    reg=entity.get("registeredAs")
+    code=reg if jurisdiction=="CN" and isinstance(reg,str) and _USCC.fullmatch(reg) else ""
+    note=f"登记标识 {code} 符合统一社会信用代码格式，须对照公示原件。" if code else "未确认统一社会信用代码。"
+    add(f"GLEIF 法定名称为{name}，登记辖区为 {jurisdiction}，记录状态为 ACTIVE，LEI {lei} 的注册状态为 ISSUED。"
+        f"LEI 与统一社会信用代码是不同标识。{note}",url,True,subject=name,code=code)
+
+
 def lookup(source, term):
     """Run a caller-authorized lookup. A usable index never establishes an operating fact."""
     plan = describe(source, term)
     stamp = datetime.now(timezone.utc).isoformat(timespec="seconds")
     results = []
 
-    def add(text, url=None, usable=False):
+    def add(text, url=None, usable=False, *, subject="", code=""):
         results.append(dict(source=source, term=plan["term"], agency=plan["agency"],
                             url=url or plan["target"], queriedAt=stamp, status="待人工核对",
                             text=text, usable=usable))
+        if source=="gleif" and usable:
+            results[-1].update(subject=subject,code=code)
 
     try:
         data = _fetch(plan)
-        (_cninfo if source == "cninfo" else _gdp)(data, plan["term"], add)
+        {"cninfo":_cninfo, "gdp":_gdp, "gleif":_gleif}[source](data, plan["term"], add)
     except TimeoutError:
         add("查询超时，请稍后重新授权查询。")
     except (OSError, HTTPException):

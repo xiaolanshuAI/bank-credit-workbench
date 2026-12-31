@@ -320,6 +320,8 @@ def export_files(p):
     for row,status in zip(requirements,statuses):
         if status in ("待补充","待确认"):
             issues.append("模板"+status+" · "+str(row.get("label",""))+" · "+str(row.get("material","")))
+    if type(p.get("pendingCount")) is int and p["pendingCount"]>0:
+        issues.append(f"另有 {p['pendingCount']} 份材料待核对，未写入案卷。")
     notes=report.review(c,issues,v["project"],mode,p.get("reviewedAt"))
     if requirements:
         notes+="\n## 模板资料进度\n\n"
@@ -348,10 +350,28 @@ def dispatch(action,p,nonce=None):
         return public_query(p,action=="lookupPreview",nonce)
     if action=="needStatus":
         return {"statuses":need_status(cleaned(p.get("case",{})),p["needs"])}
+    if action=="generic":
+        import requirements_map
+        names=[]
+        if p.get("mode")!="feedback":
+            names.append("项目贷款调查报告模板.docx" if p.get("type")=="project" else "企业授信调查报告模板.docx")
+        if p.get("mode") in ("feedback","both"):
+            names.append("审批反馈回复模板.docx")
+        inventory=[]
+        for name in names:
+            inventory.extend(sources.read_source(name,(ASSETS/name).read_bytes(),"template")["inventory"])
+        return {"needs":requirements_map.plan(inventory,intake.skeleton(),p.get("type")=="project")}
+    if action=="applyImport":
+        import intake_review
+        return intake_review.accept(cleaned(p.get("case",{})),p)
     if action=="import":
         raw=decode(p["data"])
         reference=p["kind"]=="reference"
-        result=sources.read_source(p["name"],raw,"template" if reference else p["kind"])
+        import intake_review
+        if p["kind"] in intake_review.FIELDS or p["kind"]=="material":
+            result=intake_review.read(p["name"],raw,p["kind"])
+        else:
+            result=sources.read_source(p["name"],raw,"template" if reference else p["kind"])
         if reference or p["kind"]=="template":
             import requirements_map
             needs=requirements_map.plan(result["inventory"],intake.skeleton(),True)
